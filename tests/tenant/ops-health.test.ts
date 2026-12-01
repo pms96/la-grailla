@@ -5,7 +5,8 @@ import { latestMigrationOnDisk } from '../helpers/migrations';
 import { enablePlatformEnv } from '../helpers/platform';
 import { TEST_TENANT_IDS, disconnectTenantClients, ensureTenantDatabases, resetTenantDatabase, tenantClient, withTenantForTest } from '../helpers/tenant-dbs';
 import { EMAIL_MAX_ATTEMPTS, EMAIL_WINDOW_MS } from '@/lib/email-delivery';
-import { OPS_CACHE_MS, OPS_RECONCILE_KEY, OPS_STATEMENT_TIMEOUT_MS, collectOps, collectOpsCached, parseReconcileSummary, resetOpsCacheForTests } from '@/lib/ops-health';
+import { OPS_CACHE_MS, OPS_RECONCILE_KEY, OPS_STATEMENT_TIMEOUT_MS, PENDING_OVER_MS, RECONCILE_PASS_EVERY_MS, collectOps, collectOpsCached, parseReconcileSummary, resetOpsCacheForTests } from '@/lib/ops-health';
+import { CHECKOUT_RELEASE_AFTER_MS } from '@/lib/checkout-hold';
 import * as emailDelivery from '@/lib/email-delivery';
 
 /* P0-07: el productor del bloque `ops` de /api/health, con la BD real del cliente A. Valores con datos sembrados, parcial si falla una consulta,
@@ -155,18 +156,32 @@ describe('bloque `ops` de /api/health', () => {
     expect(block.pendingOldestMinutes).toBeNull();
   });
 
-  it('pasado el plazo (más de 45 min sin liberar) sí es una señal', async () => {
-    await order({ status: 'PENDING', provider: 'sumup', paymentId: 'cs_atascado', createdAgoMs: 46 * MIN });
+  // Lote 22: la conciliación (que es quien libera) corre cada hora para no tener Neon encendido las 24 h. Un abandono normal espera por tanto hasta la liberación (40 min)
+  // MÁS una pasada (60 min): hasta 100 min. Con el umbral de antes (45 min) cada abandono salía como «pedido pendiente fuera de plazo» al muestrear la salud.
+  it('un abandono que espera a la siguiente pasada horaria (hasta 40 + 60 min) todavía no es una señal', async () => {
+    await order({ status: 'PENDING', provider: 'sumup', paymentId: 'cs_espera_pasada', createdAgoMs: 100 * MIN });
+    const block = (await ops())!;
+    expect(block.pendingOver20min).toBe(0);
+    expect(block.pendingOldestMinutes).toBeNull();
+  });
+
+  it('el umbral es la liberación más UNA pasada de la conciliación, con 5 min de margen', () => {
+    expect(RECONCILE_PASS_EVERY_MS).toBe(60 * MIN);
+    expect(PENDING_OVER_MS).toBe(CHECKOUT_RELEASE_AFTER_MS + RECONCILE_PASS_EVERY_MS + 5 * MIN);
+  });
+
+  it('pasado el plazo (más de 105 min sin liberar: la liberación y una pasada completa) sí es una señal', async () => {
+    await order({ status: 'PENDING', provider: 'sumup', paymentId: 'cs_atascado', createdAgoMs: 106 * MIN });
     const block = (await ops())!;
     expect(block.pendingOver20min).toBe(1);
-    expect(block.pendingOldestMinutes).toBe(46);
+    expect(block.pendingOldestMinutes).toBe(106);
   });
 
   it('valores correctos con datos sembrados (pendientes con pago real, emails sin enviar y fallidos de entradas y tienda, resumen del cron)', async () => {
     // Pendientes: solo cuentan los que tienen paymentId de una pasarela REAL (no la simulada) y siguen PENDING.
-    await order({ status: 'PENDING', provider: 'stripe', paymentId: 'cs_1', createdAgoMs: 50 * MIN });
+    await order({ status: 'PENDING', provider: 'stripe', paymentId: 'cs_1', createdAgoMs: 110 * MIN });
     await order({ status: 'PENDING', provider: 'sumup', paymentId: 'cs_2', createdAgoMs: 10 * MIN });
-    await shop({ status: 'PENDING', provider: 'stripe', paymentId: 'cs_3', createdAgoMs: 90 * MIN, due: false });
+    await shop({ status: 'PENDING', provider: 'stripe', paymentId: 'cs_3', createdAgoMs: 130 * MIN, due: false });
     await order({ status: 'PENDING', provider: 'mock', paymentId: 'mock_1', createdAgoMs: 500 * MIN }); // simulada: no cuenta
     await order({ status: 'PENDING', provider: null, paymentId: null, createdAgoMs: 500 * MIN }); // nunca llegó a la pasarela: no cuenta
     await order({ status: 'COMPLETED', provider: 'stripe', paymentId: 'cs_4', createdAgoMs: 500 * MIN }); // ya pagado: no cuenta
@@ -189,8 +204,8 @@ describe('bloque `ops` de /api/health', () => {
 
     const block = (await ops())!;
     expect(Object.keys(block).sort()).toEqual(['emailsFailed', 'emailsUnsent', 'gateway', 'generatedAt', 'obligations', 'pendingOldestMinutes', 'pendingOver20min', 'reconcile', 'sales']);
-    expect(block.pendingOldestMinutes).toBe(90); // el PENDING de tienda de hace 90 min
-    expect(block.pendingOver20min).toBe(2); // los de 50 y 90 min (el de 10 min sigue dentro de su plazo)
+    expect(block.pendingOldestMinutes).toBe(130); // el PENDING de tienda de hace 130 min
+    expect(block.pendingOver20min).toBe(2); // los de 110 y 130 min (el de 10 min sigue dentro de su plazo)
     expect(block.emailsUnsent).toBe(3); // 2 de entradas + 1 de tienda
     expect(block.emailsFailed).toBe(2); // 1 de entradas + 1 de tienda
     expect(block.reconcile).toEqual({ lastRunAt, errors: 2, unknown: 1, processing: 3, stuckOver24h: 4 });
@@ -229,7 +244,7 @@ describe('bloque `ops` de /api/health', () => {
     }
 
     it('si falla UNA consulta, `ops` sale parcial (ese campo null) y el resto sigue; el health NO falla', async () => {
-      await order({ status: 'PENDING', provider: 'stripe', paymentId: 'cs_1', createdAgoMs: 45 * MIN });
+      await order({ status: 'PENDING', provider: 'stripe', paymentId: 'cs_1', createdAgoMs: 120 * MIN }); // pasado el umbral (liberación + una pasada horaria, 105 min)
       await db().appConfig.create({ data: { key: OPS_RECONCILE_KEY, value: JSON.stringify({ lastRunAt: ago(MIN).toISOString(), errors: 0, unknown: 0, processing: 0, stuckOver24h: 0 }) } });
       vi.spyOn(console, 'error').mockImplementation(() => {});
       await withRenamedTables(['ShopOrder'], async () => {

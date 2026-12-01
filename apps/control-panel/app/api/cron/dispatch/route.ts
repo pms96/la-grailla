@@ -10,7 +10,8 @@ import { refreshAllSnapshots } from '@/lib/services/license';
 import { controlSchemaStatus } from '@/lib/services/control-schema';
 
 /* Único disparador de tareas periódicas. Lo llama Vercel Cron (apps/control-panel/vercel.json) con `Authorization: Bearer $CRON_SECRET`:
- *   GET /api/cron/dispatch?job=tenants            → tareas de cada cliente que toquen ahora (cada 5 min)
+ *   GET /api/cron/dispatch?job=tenants            → tareas de cada cliente que toquen ahora (cada hora, en el minuto 7; lote 22: antes cada 5 min, lo que mantenía Neon encendido las 24 h).
+ *                                                   Cada tarea lleva su propio intervalo (TENANT_JOBS): salud cada 12 h, pagos y sala de espera cada hora, pasarela a diario.
  *   GET /api/cron/dispatch?job=tenants&only=health
  *   GET /api/cron/dispatch?job=snapshots-refresh  → vuelve a publicar los registros (a diario; si no, la licencia deja de avanzar)
  * Esta ruta se autentica sola (no hay sesión de operador): sin el secreto, 401.

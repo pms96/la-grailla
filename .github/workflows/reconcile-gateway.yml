@@ -1,11 +1,12 @@
 name: Reconcile gateway (diaria)
 
 # H-129: la conciliación diaria pasarela → BD (alerta nº 1 de la auditoría: «cobro sin pedido») solo la disparaba el panel. Mientras el cliente real siga fuera del panel
-# (o el panel esté caído) nadie la ejecutaba. Es de solo lectura e idempotente: si el panel también la dispara, no pasa nada. Una vez al día, a las 04:47 UTC.
+# (o el panel esté caído) nadie la ejecutaba. Es de solo lectura e idempotente: si el panel también la dispara, no pasa nada. Una vez al día, a las 04:07 UTC.
+# Lote 22: pasó de las 04:47 a las 04:07, el minuto en que ya despiertan Neon la conciliación de pagos y el disparador del panel (un solo despertar, no uno por tarea).
 # Se retira junto con los otros dos workflows de cron cuando el proyecto `platform` sirva a La Grailla y el disparador del panel lleve días sin errores.
 on:
   schedule:
-    - cron: '47 4 * * *'
+    - cron: '7 4 * * *'
   workflow_dispatch: {}
 
 permissions: {}

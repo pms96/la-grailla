@@ -42,8 +42,9 @@ export async function listOperators() {
 
 // ── Salud y operación (M7) ───────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Una comprobación más vieja que esto se considera «sin datos» (el disparador corre cada 5 min). */
-export const HEALTH_STALE_MS = 20 * 60_000;
+/** Una comprobación más vieja que esto se considera «sin datos». Lote 22: la salud se sondea cada 12 h (antes cada 5 min, con 20 min de tolerancia); 14 h dejan 2 h de holgura sobre un ciclo
+ *  (si un sondeo falla se reintenta cada hora, así que un fallo suelto no la vuelve «antigua»). Un test la ata al intervalo de `TENANT_JOBS.health`. */
+export const HEALTH_STALE_MS = 14 * 3_600_000;
 /** El refresco diario de snapshots debería haber publicado hace menos que esto. */
 export const PUBLISH_STALE_MS = 36 * 3_600_000;
 

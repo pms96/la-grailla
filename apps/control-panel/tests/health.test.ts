@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { prisma } from '@/lib/db';
 import { HEALTH_STALE_MS, PUBLISH_STALE_MS, assessSubscription, healthOverview } from '@/lib/queries';
 import { probeTenantHealth } from '@/lib/services/health';
+import { TENANT_JOBS } from '@/lib/services/crons';
 import { verifyDomainManually } from '@/lib/services/domains';
 import { publishSubscription } from '@/lib/services/snapshot';
 import { generateMasterKey } from '@grailla/contracts';
@@ -32,6 +33,13 @@ describe('assessSubscription', () => {
     const bad = assessSubscription({ ...base, crons: [{ job: 'reconcile-payments', consecutiveFailures: 3, lastError: 'HTTP 503' }] }, NOW);
     expect(bad.level).toBe('bad');
     expect(bad.problems[0]).toMatch(/desde hace 3/);
+  });
+
+  // Lote 22: la salud se sondea 2 veces al día (cada 12 h); con el límite de antes (20 min) CADA cliente aparecería con «comprobación antigua» casi todo el día.
+  it('una comprobación de salud de hace unas horas NO es antigua; solo lo es pasado el ciclo de 12 h con holgura', () => {
+    expect(HEALTH_STALE_MS).toBeGreaterThan(TENANT_JOBS.health.intervalMs);
+    expect(assessSubscription({ ...base, health: { ...base.health, checkedAt: new Date(NOW - 11 * 3_600_000) } }, NOW).level).toBe('ok');
+    expect(assessSubscription({ ...base, health: { ...base.health, checkedAt: new Date(NOW - 15 * 3_600_000) } }, NOW).level).toBe('warn');
   });
 
   it('una migración fallida y un registro sin republicar se señalan', () => {

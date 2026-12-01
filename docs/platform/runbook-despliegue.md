@@ -450,3 +450,49 @@ El workflow se niega a ejecutarse (y dice por qué) si no hay secreto, si la URL
 **Garantías.** Dos anulaciones a la vez aplican solo una (la otra recibe 409). La anulación toma el mismo cerrojo por evento que la venta de taquilla, así que una venta y una anulación simultáneas no leen aforo ni stock obsoletos. Si el rastro no se pudo escribir, no se anula nada: todo va en la misma transacción. Con la licencia vencida sigue permitida (es dinero ya cobrado, como cancelar o reembolsar).
 
 **Límites.** No toca el email ni los avisos ya enviados al comprador (las ventas de puerta no llevan email real). No revierte los escaneos que ya constan en el registro de entradas: se conservan como historial. Los pedidos de tienda y los de pasarela no pasan por aquí.
+
+## 23. Menos uso de Neon: las tareas periódicas pasan a cada hora (lote 22)
+
+**El problema.** Neon (plan gratuito) **apaga el cómputo a los 5 minutos sin uso** y cobra por **horas de cómputo** al mes; si se agotan, la BD se bloquea hasta el mes siguiente. Había tareas que tocaban la BD de cada cliente **cada 5 minutos** (la salud y la conciliación de pagos, en el panel y, la de pagos, también en GitHub). Cada golpe despierta el cómputo, así que **la BD estaba encendida las 24 horas aunque nadie visitara la web**. No era una comprobación horaria: eran cuatro tareas, dos de ellas duplicadas.
+
+**Qué hay ahora.**
+
+| Tarea | Antes | Ahora |
+|---|---|---|
+| Salud (la app y la BD de cada cliente) | cada 5 min | **2 veces al día** (cada 12 h); si un sondeo falla, se reintenta **cada hora** hasta que vuelve |
+| Conciliación de pagos (SumUp sin webhook, libera aforo de abandonos) | cada 5 min (panel y GitHub) | **cada hora** |
+| Limpieza de la sala de espera | cada 30 min (panel y GitHub) | **cada hora** |
+| Conciliación con la pasarela | a diario | a diario (sin cambios de frecuencia) |
+| Refresco de registros del panel | a diario | a diario (sin cambios de frecuencia) |
+
+Todo cae en el **minuto 7**: el disparador del panel (`apps/control-panel/vercel.json`) y los tres workflows de GitHub, para que el cómputo se despierte **una vez por hora** y no una por tarea. Es una alineación «de mejor esfuerzo»: GitHub puede retrasar los crons programados unos minutos.
+
+**Qué se nota.**
+- *Comprador:* quien paga con SumUp y cierra la pestaña antes de volver a la confirmación recibe su entrada **hasta 1 h** más tarde (antes, 5 min). Quien vuelve a la confirmación, o paga con Stripe (que tiene webhook), no nota nada.
+- *Aforo:* el aforo retenido por un checkout abandonado se libera **hasta 1 h** más tarde (la liberación es a los 40 min, y la conciliación que la ejecuta pasa cada hora). En una venta con la entrada casi agotada, un abandono tarda más en volver a estar disponible.
+- *Operador:* una caída de la web se detecta en el siguiente sondeo de salud (hasta 12 h) y, como tras un fallo se reintenta cada hora, el aviso sale al **segundo fallo seguido** (una hora después). Las señales de negocio de la salud (pagos pendientes, emails sin enviar, «el reconcile no corre») se miran dos veces al día, no cada 5 min.
+- *Emails de pedidos sin enviar* (reintentos y pedidos gratuitos): el barrido atiende hasta **30 por pasada** (eran 5 por pasada cada 5 min). Lo limita el tiempo (12 s), no este número.
+
+**Umbrales que se movieron a la vez** (si no, saltarían falsas alarmas; los tests los atan a las cadencias):
+
+| Umbral | Antes | Ahora | Por qué |
+|---|---|---|---|
+| «El reconcile no corre» (`RECONCILE_STALE_MIN`) | 25 min | **90 min** | una pasada normal es de 60 min |
+| Pedido pendiente «fuera de plazo» (front, `PENDING_OVER_MS`) | 45 min | **105 min** | liberación (40) + una pasada (60) + 5 |
+| Pedido pendiente «sin resolver» = fallo (`PENDING_CRITICAL_MIN`) | 60 min | **165 min** | dos pasadas perdidas |
+| «Sin poder medir el negocio» (`OPS_BLIND_AFTER`) | 3 sondeos (≈ 15 min) | **2 sondeos (≈ 24 h)** | los sondeos son cada 12 h |
+| Comprobación de salud «antigua» (`HEALTH_STALE_MS`) | 20 min | **14 h** | un ciclo de 12 h + holgura |
+| Margen de vencimiento de una tarea (`DUE_GRACE_MS`) | 1 min | **10 min** | con un disparador horario, 1 min hacía que una tarea saltara una vuelta y corriera cada 2 h |
+
+El aviso «la tarea falla» sigue siendo al **3.er fallo seguido** (≈ 3 h con tareas horarias; la salud, al 2.º).
+
+**Latido.** El latido del disparador (`HEARTBEAT_URL`) llega ahora **una vez por hora**: en healthchecks.io, periodo **1 h** y margen **30 min** (antes 10 min y 10 min). `HEARTBEAT_SNAPSHOTS_URL` (diario) no cambia.
+
+**Una venta grande.** Si esperas mucha demanda con SumUp: antes de abrirla, y de vez en cuando durante ella, lanza la conciliación a mano (Actions → «Reconcile pending payments» → Run workflow). Es la misma llamada, sin esperar a la siguiente hora.
+
+**Cómo comprobar el ahorro.** En la consola de Neon, la gráfica de uso de cómputo del proyecto. Con el ritmo anterior el cómputo estaba activo las 24 h; ahora debería quedar en unas pocas horas al día (el despertar de cada hora en punto más las visitas reales). Si sigue alto, mira qué más toca la BD: el tráfico real o un monitor externo que consulte `/api/health` (hace un `SELECT 1`) cada pocos minutos.
+
+**Límites y alternativas.**
+- Un monitor externo (UptimeRobot, Better Stack) sobre `/api/health` cada pocos minutos **volvería a mantener Neon despierto**. Si lo montas, que sea cada 30-60 min.
+- Con el cómputo ya despierto por la conciliación horaria, la salud costaría casi nada si corriera en esa misma pasada (cada hora). Se dejó en 12 h por decisión del propietario; es un cambio de una línea (`TENANT_JOBS.health.intervalMs`) si se prefiere vigilar más.
+- Volver atrás: poner los `cron` anteriores en los workflows y en `apps/control-panel/vercel.json`, y los intervalos de `TENANT_JOBS` y los umbrales de la tabla; los tests fallan hasta que coinciden.

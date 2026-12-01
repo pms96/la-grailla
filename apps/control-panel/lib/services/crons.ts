@@ -22,12 +22,20 @@ export type TenantJob = { name: string; intervalMs: number; kind: 'cron' | 'heal
  * confirma los cobros de SumUp, y el front ni siquiera llegaba a dejar su resumen. 55 s: justo por debajo de lo que el front puede tardar. */
 export const RECONCILE_CALL_TIMEOUT_MS = 55_000;
 
+/* Lote 22 · Neon en plan gratuito: el cómputo se apaga a los 5 min sin uso y se cobra por horas (CU-h); pasarse del límite mensual bloquea la BD hasta el mes siguiente. Cada tarea
+ * que tocaba la BD de un cliente cada 5 min (salud y conciliación de pagos) la mantenía encendida las 24 h aunque nadie visitara la web. Ahora:
+ *   - salud: 2 veces al día (cada 12 h); si un sondeo FALLA se reintenta cada hora hasta que vuelve (ver HEALTH_RETRY_MS), para no tardar medio día en confirmar una caída;
+ *   - conciliación de pagos y limpieza de la sala de espera: cada hora (el disparador del panel y los workflows de GitHub caen en el mismo minuto: un solo despertar);
+ *   - conciliación con la pasarela: a diario, como antes.
+ * Coste de la conciliación horaria: un comprador que cierra la pestaña tras pagar con SumUp (sin webhook) espera hasta 1 h su entrada; el aforo de un checkout abandonado se libera hasta 1 h
+ * más tarde. Los umbrales que dependen de estas cadencias están en ops-rules.ts (RECONCILE_STALE_MIN, PENDING_CRITICAL_MIN, OPS_BLIND_AFTER), en queries.ts (HEALTH_STALE_MS) y en
+ * lib/ops-health.ts del front (RECONCILE_PASS_EVERY_MS); hay tests que los atan a estos intervalos. */
 export const TENANT_JOBS: Record<string, TenantJob> = {
-  'reconcile-payments': { name: 'reconcile-payments', intervalMs: 5 * 60_000, kind: 'cron', path: '/api/cron/reconcile-payments', maxBackoffMs: 15 * 60_000, callTimeoutMs: RECONCILE_CALL_TIMEOUT_MS },
+  'reconcile-payments': { name: 'reconcile-payments', intervalMs: 60 * 60_000, kind: 'cron', path: '/api/cron/reconcile-payments', maxBackoffMs: 60 * 60_000, callTimeoutMs: RECONCILE_CALL_TIMEOUT_MS },
   // Conciliación inversa pasarela → BD (alerta nº 1 de la auditoría: «cobro sin pedido»). Una vez al día por cliente; solo lectura. Un fallo se reintenta con backoff (tope 1 h).
   'reconcile-gateway': { name: 'reconcile-gateway', intervalMs: 24 * 60 * 60_000, kind: 'cron', path: '/api/cron/reconcile-gateway', callTimeoutMs: RECONCILE_CALL_TIMEOUT_MS },
-  'cleanup-waiting-room': { name: 'cleanup-waiting-room', intervalMs: 30 * 60_000, kind: 'cron', path: '/api/cron/cleanup-waiting-room' },
-  health: { name: 'health', intervalMs: 5 * 60_000, kind: 'health' },
+  'cleanup-waiting-room': { name: 'cleanup-waiting-room', intervalMs: 60 * 60_000, kind: 'cron', path: '/api/cron/cleanup-waiting-room' },
+  health: { name: 'health', intervalMs: 12 * 60 * 60_000, kind: 'health' },
 };
 
 /** Presupuesto mínimo del disparador (H-125): por debajo de lo que dura una llamada de `reconcile-payments` (55 s) esa tarea no se lanzaría NUNCA y el disparador respondería 200 si otras cortas
@@ -39,20 +47,27 @@ export function effectiveCronBudgetMs(requested: number): number {
   return Math.max(MIN_CRON_BUDGET_MS, requested);
 }
 
-/** Margen para que un disparador que llega unos segundos «antes» de lo previsto no salte una vuelta entera. */
-export const DUE_GRACE_MS = 60_000;
+/** Margen para que un disparador que llega «antes» de lo previsto no salte una vuelta entera. Con el disparador cada hora (antes cada 5 min, con 1 min de margen) el margen tiene que cubrir
+ *  la llamada más lenta (55 s, que se anota al TERMINAR) y el retraso con que Vercel lance el cron: con 1 min, una pasada que acababa a las :08:20 dejaba la tarea para las 09:07:20, el
+ *  disparador llegaba a las 09:07:00 y la tarea esperaba otra hora entera (reconcile cada 2 h). Con 10 min siempre está vencida en la siguiente pasada horaria. */
+export const DUE_GRACE_MS = 10 * 60_000;
 export const MAX_BACKOFF_MS = 60 * 60_000;
 /** Tiempo máximo de una llamada a un cliente si no se indica otro. */
 export const DEFAULT_CALL_TIMEOUT_MS = 20_000;
+/** Cada cuánto se reintenta un sondeo de salud que FALLA. La salud se mira cada 12 h, pero una caída no puede esperar medio día para confirmarse: el segundo fallo seguido (1 h después) avisa. */
+export const HEALTH_RETRY_MS = 60 * 60_000;
 
-/** Próxima ejecución tras `failures` fallos seguidos (0 = éxito). La salud no se espacia: interesa verla caer y recuperarse. */
+/** Próxima ejecución tras `failures` fallos seguidos (0 = éxito). Todas llevan el margen `DUE_GRACE_MS`, para que el reintento caiga en la siguiente pasada del disparador y no en la de después. */
 export function nextRunDelay(job: TenantJob, failures: number): number {
-  if (failures <= 0 || job.kind === 'health') return Math.max(0, job.intervalMs - DUE_GRACE_MS);
-  // Un cobro SumUp sin webhook solo se confirma con esta tarea: su espera máxima es corta (15 min) aunque el cliente lleve horas fallando.
-  return Math.min(job.maxBackoffMs ?? MAX_BACKOFF_MS, job.intervalMs * 2 ** (failures - 1));
+  if (failures <= 0) return Math.max(0, job.intervalMs - DUE_GRACE_MS);
+  // La salud no se espacia (interesa verla caer y recuperarse): con fallo vuelve a mirarse a la hora, no a las 12 h.
+  if (job.kind === 'health') return Math.max(0, HEALTH_RETRY_MS - DUE_GRACE_MS);
+  // Un cobro SumUp sin webhook solo se confirma con esta tarea: su espera máxima es de una pasada (1 h) aunque el cliente lleve horas fallando.
+  return Math.max(0, Math.min(job.maxBackoffMs ?? MAX_BACKOFF_MS, job.intervalMs * 2 ** (failures - 1)) - DUE_GRACE_MS);
 }
 
-/** Fallos seguidos de una tarea tras los que se avisa. La salud es la más sensible (una caída se nota en ~10 min); el resto tolera un tropiezo suelto. */
+/** Fallos seguidos de una tarea tras los que se avisa. La salud es la más sensible (se reintenta cada hora tras un fallo: el aviso sale a la hora siguiente); el resto tolera un tropiezo suelto.
+ *  Con las tareas cada hora, el tercer fallo seguido llega a las ~3 h. */
 export const alertAfterFailures = (job: TenantJob) => (job.kind === 'health' ? 2 : 3);
 /** Tope de avisos por pasada: una caída general no debe mandar un mensaje por cliente. */
 export const MAX_ALERTS_PER_RUN = 10;

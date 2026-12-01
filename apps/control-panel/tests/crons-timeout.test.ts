@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateMasterKey } from '@grailla/contracts';
 import { prisma } from '@/lib/db';
 import type { Alert } from '@/lib/services/alerts';
-import { DEFAULT_CALL_TIMEOUT_MS, RECONCILE_CALL_TIMEOUT_MS, TENANT_JOBS, alertAfterFailures, dispatchTenantJobs, nextRunDelay } from '@/lib/services/crons';
+import { DEFAULT_CALL_TIMEOUT_MS, DUE_GRACE_MS, RECONCILE_CALL_TIMEOUT_MS, TENANT_JOBS, alertAfterFailures, dispatchTenantJobs, nextRunDelay } from '@/lib/services/crons';
 import { verifyDomainManually } from '@/lib/services/domains';
 import { publishSubscription } from '@/lib/services/snapshot';
 import { createTenant } from '@/lib/services/tenants';
@@ -111,12 +111,13 @@ describe('efecto en el backoff y en los 3 fallos seguidos', () => {
     await dispatchTenantJobs({ jobs: ['reconcile-payments'], fetchImpl: slowOk, now: () => clock });
     const row = await prisma.cronState.findUnique({ where: { subscriptionId_job: { subscriptionId: id, job: 'reconcile-payments' } } });
     expect(row).toMatchObject({ lastStatus: 'ok', consecutiveFailures: 0 });
-    // el siguiente intento sigue siendo a los 5 min (menos la gracia), no se espacia
+    // el siguiente intento sigue siendo a la hora (menos la gracia), no se espacia
     expect(row!.nextRunAt.getTime() - clock).toBe(nextRunDelay(TENANT_JOBS['reconcile-payments'], 0));
 
-    // Siguen valiendo: backoff exponencial con tope de 15 min y aviso crítico al tercer fallo seguido
+    // Lote 22: con la tarea cada hora, tras un fallo se reintenta en la hora siguiente (el tope de espera es 1 h); el aviso crítico sigue siendo al tercer fallo seguido (≈ 3 h).
     const job = TENANT_JOBS['reconcile-payments'];
-    expect([1, 2, 3, 4].map((n) => nextRunDelay(job, n))).toEqual([5 * 60_000, 10 * 60_000, 15 * 60_000, 15 * 60_000]);
+    const hourMinusGrace = 60 * 60_000 - DUE_GRACE_MS; // el margen hace que el reintento caiga en la siguiente pasada horaria, no en la de después
+    expect([1, 2, 3, 4].map((n) => nextRunDelay(job, n))).toEqual([hourMinusGrace, hourMinusGrace, hourMinusGrace, hourMinusGrace]);
     expect(alertAfterFailures(job)).toBe(3);
   });
 

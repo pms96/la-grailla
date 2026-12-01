@@ -5,10 +5,13 @@ name: Cleanup waiting room
 # solo permite tareas diarias, y esto conviene que corra más a menudo para
 # que la tabla no se llene entre evento y evento.
 #
+# Lote 22: cada hora, en el minuto 7 (antes cada 30 min). Solo borra filas de más de 24 h, así que la frecuencia no cambia nada visible; lo que cuesta es despertar Neon
+# (plan gratuito: se apaga tras 5 min sin uso y se cobra por horas de cómputo). Comparte despertar con reconcile-payments.yml y con el disparador del panel.
+#
 # H-129: una sola ejecución a la vez, con tope de tiempo y sin permisos sobre el repositorio (ver reconcile-payments.yml).
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '7 * * * *'
   workflow_dispatch: {}
 
 permissions: {}

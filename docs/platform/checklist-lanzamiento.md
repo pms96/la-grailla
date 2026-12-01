@@ -37,23 +37,25 @@ Opcionales, pero sin ellos nadie te avisa si algo se para. Las del panel van en 
 
 | Variable | Dónde | Para qué |
 |---|---|---|
-| `HEARTBEAT_URL` | Panel (Vercel) | Latido contra la caída del propio panel. Crea una comprobación en **healthchecks.io** (gratis): periodo 10 min, margen 10 min, tu móvil o correo como destino, y pon su URL de «ping». |
+| `HEARTBEAT_URL` | Panel (Vercel) | Latido contra la caída del propio panel. Crea una comprobación en **healthchecks.io** (gratis): **periodo 1 h, margen 30 min** (el disparador del panel corre cada hora, en el minuto 7: §23), tu móvil o correo como destino, y pon su URL de «ping». |
 | `HEARTBEAT_SNAPSHOTS_URL` | Panel (Vercel) | El mismo latido para el refresco diario de registros (04:17 UTC): otra comprobación de healthchecks.io, periodo 24 h y margen 2 h. |
 | `ALERT_WEBHOOK_URL` y/o `ALERT_EMAIL_TO` | Panel (Vercel) | A dónde llegan las alertas. ntfy (gratis): instala la app, suscríbete a un tema largo y secreto (`grailla-` + `openssl rand -hex 12`) y pon `https://ntfy.sh/grailla-…`. La URL es un secreto. Para el correo hace falta el SMTP del panel (`PANEL_SMTP_*`). |
 | `PLATFORM_ALERT_URL` | Front (proyecto de plataforma) | Avisa al operador de un cobro o reembolso de un pedido que no existe en la BD del cliente (un webhook apuntado al cliente equivocado). Debe ser una URL `https` (por ejemplo, un tema de ntfy). |
 | `SENTRY_DSN` | Front (proyecto de plataforma) | Errores de servidor de cobros y webhooks en Sentry. Solo lo usa el front: el panel no tiene Sentry. |
 | `SMOKE_URLS` | GitHub (variable de repositorio) | URLs que comprueba el smoke tras desplegar; una por cliente. |
 | `DIRECT_URL` | Proyecto antiguo | Solo si aún despliegas el proyecto antiguo `la-grailla`; ya está desconectado del repo, así que puedes ignorarla. |
-| Monitor externo | UptimeRobot o Better Stack (gratis) | Sobre `https://www.lagrailla.es/api/health` y la dirección de cada cliente: te avisa aunque el panel y Vercel Cron estén caídos. Cinco minutos. |
+| Monitor externo | UptimeRobot o Better Stack (gratis) | Sobre `https://www.lagrailla.es/api/health` y la dirección de cada cliente: te avisa aunque el panel y Vercel Cron estén caídos. Cinco minutos de configuración. **Frecuencia de 30-60 min, no de 5:** `/api/health` consulta la BD y un golpe cada pocos minutos mantiene Neon encendido las 24 h (§23). |
 
 ## 5. Si algo sale mal
 - **Cortar la web de un cliente ya:** panel → ficha del cliente → **Emergencia** (en segundos, sin publicar; no toca webhooks de pago ni crons).
 - **Marcha atrás del front:** solo con el módulo Contabilidad apagado en ese cliente mientras dure (§2).
 - **Venta de puerta equivocada:** Administración → Ventas → «Anular venta de puerta» (solo el propietario, con motivo; la caja y el aforo se corrigen; el dinero se devuelve en caja) (§22).
+- **Venta grande con SumUp:** los cobros sin confirmar y el aforo de los abandonos se revisan **cada hora** (no cada 5 min, para no tener Neon encendido las 24 h). Antes de abrirla y de vez en cuando durante ella, lanza la conciliación a mano: Actions → «Reconcile pending payments» → Run workflow (§23).
 - **Un comprador no puede abrir su entrada:** los enlaces caducan 30 días después del evento; un administrador abre el pedido y descarga el PDF (§21).
 - **La BD de control va por detrás del panel:** aviso rojo en todas las pantallas del panel y latido de fallo; workflow «Migrar la BD de control» (§18).
 
 ## 6. Después del lanzamiento, cuando toque
+- **Consumo de Neon:** mira la gráfica de uso de cómputo en la consola de Neon la primera semana tras desplegar el lote 22. Debería pasar de ~24 h al día a unas pocas horas (§23). Si sigue alto, busca otro disparador que toque la BD cada pocos minutos.
 - **Dependabot** abre un PR al mes con acciones de GitHub nuevas: mirar que el CI salga en verde antes de fusionarlo.
 - **Purga de `ProcessedWebhookEvent`** si pasa de ~1 millón de filas (§8).
 - **Stock fantasma (H-039):** no añadir tallas o colores a un producto con pedidos pendientes (§8).

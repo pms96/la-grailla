@@ -41,10 +41,10 @@ async function publishedTenant(name = `Cliente ${Math.random().toString(36).slic
   return { name, host: t.domain.host, subscriptionId: t.subscription.id };
 }
 
-/** Un reloj que se adelanta lo bastante entre pasadas para que todo vuelva a estar vencido (el backoff máximo es de una hora). */
+/** Un reloj que se adelanta lo bastante entre pasadas para que todo vuelva a estar vencido: el backoff máximo es de una hora y la salud, con éxito, se repite a las 12 h (lote 22). */
 function clock() {
   let t = Date.now();
-  return { now: () => t, next: () => void (t += 3 * 3_600_000) };
+  return { now: () => t, next: () => void (t += 13 * 3_600_000) };
 }
 
 const fail500 = async () => new Response('{}', { status: 500 });

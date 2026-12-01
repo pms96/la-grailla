@@ -10,10 +10,16 @@ const root = path.resolve(__dirname, '..');
 const config = JSON.parse(fs.readFileSync(path.join(root, 'vercel.json'), 'utf8')) as { regions?: string[]; crons?: { path: string; schedule: string }[] };
 
 describe('vercel.json del panel', () => {
-  it('programa el disparador de clientes (cada 5 min) y el refresco diario de snapshots', () => {
+  it('programa el disparador de clientes (cada hora) y el refresco diario de snapshots', () => {
     const byJob = new Map((config.crons ?? []).map((c) => [new URL(c.path, 'http://x').searchParams.get('job'), c]));
-    expect(byJob.get('tenants')?.schedule).toBe('*/5 * * * *');
+    // Lote 22: era `*/5`. Con Neon en plan gratuito (se apaga tras 5 min sin uso, se cobra por horas de cómputo) un golpe cada 5 min lo mantiene encendido las 24 h.
+    expect(byJob.get('tenants')?.schedule).toMatch(/^\d+ \* \* \* \*$/);
     expect(byJob.get('snapshots-refresh')?.schedule).toMatch(/^\d+ \d+ \* \* \*$/);
+  });
+
+  it('el disparador y el refresco diario caen en el mismo minuto: la BD se despierta una vez, no dos', () => {
+    const minutes = new Set((config.crons ?? []).map((c) => c.schedule.split(' ')[0]));
+    expect([...minutes]).toHaveLength(1);
   });
 
   it('todas las rutas apuntan al disparador y las tareas `only` existen', () => {

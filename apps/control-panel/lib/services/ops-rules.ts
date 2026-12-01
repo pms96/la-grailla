@@ -8,18 +8,20 @@ import type { OpsBlock } from '@grailla/contracts';
  * tabla ni columna nuevas. Cada señal se reconoce por una frase fija (`needle`): si se cambia el texto, hay que cambiarla aquí también (hay test). */
 
 /** Pedido pendiente de pago FUERA DE PLAZO por encima de esta edad: de «aviso» a «fallo» (la pasarela o el reconcile no lo resuelven solos).
- *  El front solo informa de pendientes con más de ~45 min (el sistema los libera a los 40): a 60 min lleva ≥ 3 pasadas del reconcile sin resolverse (H-115). */
-export const PENDING_CRITICAL_MIN = 60;
-/** El reconcile corre cada 5 min, pero tras fallos el panel lo espacia hasta 15 min (tope del backoff) y con muchos clientes y una pasarela lenta cada pasada puede quedar aún más
- *  espaciada: 15 coincidía con ese tope y daba «crítico» sin que el cron estuviera roto (H-120). Con 25, el aviso es de verdad «no corre». */
-export const RECONCILE_STALE_MIN = 25;
+ *  Lote 22: el reconcile corre cada hora. El front solo informa de pendientes con más de 105 min (liberación a los 40 + una pasada de 60 + 5 de margen); a 165 min el pedido lleva DOS pasadas
+ *  completas sin resolverse. Antes, con el reconcile cada 5 min: 45 min de umbral y 60 de «fallo», ≥ 3 pasadas (H-115). */
+export const PENDING_CRITICAL_MIN = 165;
+/** El reconcile corre cada hora (lote 22; antes cada 5 min), y tras fallos el panel lo reintenta a la hora siguiente (tope del backoff: 1 h). Con muchos clientes y una pasarela lenta cada pasada puede
+ *  quedar aún más espaciada: un umbral igual al tope daba «crítico» sin que el cron estuviera roto (H-120). Con 90 min (hora y media), el aviso es de verdad «no corre»: se ha perdido al menos una pasada. */
+export const RECONCILE_STALE_MIN = 90;
 /** Emails sin enviar: se avisa si la señal se mantiene al menos este tiempo (dos comprobaciones seguidas), no por un tropiezo suelto. */
 export const EMAILS_SUSTAINED_MS = 10 * 60_000;
 /** La conciliación diaria con la pasarela corre cada 24 h; si la última pasada es más vieja que esto, no está corriendo (margen de un día perdido + reintentos). */
 export const GATEWAY_STALE_H = 36;
 
-/** H-118: sondeos seguidos sin poder medir `ops` a partir de los cuales se avisa (a 5 min por sondeo, ≈ 15 min a ciegas). */
-export const OPS_BLIND_AFTER = 3;
+/** H-118: sondeos seguidos sin poder medir `ops` a partir de los cuales se avisa. Lote 22: la salud se sondea cada 12 h, así que 2 sondeos son ≈ 24 h a ciegas (antes, 3 sondeos a 5 min: ≈ 15 min);
+ *  con 3 serían 36 h. */
+export const OPS_BLIND_AFTER = 2;
 
 /** H-123: un fallo (gravedad «critical») que SIGUE ahí se vuelve a avisar pasado este tiempo; antes avisaba una vez y se callaba para siempre. Los avisos (ámbar) no se repiten. */
 export const REMIND_CRITICAL_AFTER_MS = 6 * 3_600_000;
@@ -37,7 +39,7 @@ const SEP = ' · ';
 /** Frase fija con la que se reconoce cada señal en la línea guardada. */
 const NEEDLE: Record<OpsKey, string> = {
   pending: 'pendientes de pago fuera de plazo',
-  pending_critical: 'pendientes de pago sin resolver tras más de 60 min',
+  pending_critical: `pendientes de pago sin resolver tras más de ${PENDING_CRITICAL_MIN} min`,
   emails_unsent: 'emails de confirmación sin enviar',
   emails_failed: 'emails de confirmación con error de envío',
   reconcile_errors: 'el reconcile tiene errores',
@@ -102,7 +104,7 @@ const minutes = (n: number) => Math.round(n);
 /** Gravedad y título de cada señal, para poder CONSERVARLA tal cual cuando el front no pudo medirla en esta pasada. */
 const META: Record<OpsKey, { severity: OpsSeverity; title: string }> = {
   pending: { severity: 'warning', title: 'pedidos pendientes de pago' },
-  pending_critical: { severity: 'critical', title: 'pedidos pendientes de pago sin resolver (más de 60 min)' },
+  pending_critical: { severity: 'critical', title: `pedidos pendientes de pago sin resolver (más de ${PENDING_CRITICAL_MIN} min)` },
   emails_unsent: { severity: 'warning', title: 'emails sin enviar' },
   emails_failed: { severity: 'critical', title: 'emails con error de envío' },
   reconcile_errors: { severity: 'critical', title: 'el reconcile tiene errores' },
@@ -127,7 +129,7 @@ export function evaluateOps(ops: OpsBlock, now: number, previousError: string | 
   const prev = previousFindings(previousError);
   const findings: OpsFinding[] = [];
 
-  // 1. Pedidos pendientes de pago FUERA DE PLAZO (el front solo cuenta los de más de ~45 min): aviso; el más antiguo > 60 min = fallo (y es lo único que se muestra: no se duplica la línea).
+  // 1. Pedidos pendientes de pago FUERA DE PLAZO (el front solo cuenta los de más de 105 min): aviso; el más antiguo > PENDING_CRITICAL_MIN = fallo (y es lo único que se muestra: no se duplica la línea).
   // Un contador NULO es «no se pudo medir» (falló la consulta del front), no «no hay nada»: se conserva lo que ya constaba en lugar de dar
   // por resuelto un problema que quizá sigue ahí (un falso «recuperado»).
   const carry = (...keys: OpsKey[]) => {
@@ -144,7 +146,7 @@ export function evaluateOps(ops: OpsBlock, now: number, previousError: string | 
     findings.push({
       key: 'pending_critical',
       severity: 'critical',
-      title: 'pedidos pendientes de pago sin resolver (más de 60 min)',
+      title: `pedidos pendientes de pago sin resolver (más de ${PENDING_CRITICAL_MIN} min)`,
       line: `${OPS_PREFIX}pedidos ${NEEDLE.pending_critical} — ${minutes(ops.pendingOver20min)} fuera de plazo${oldestTxt}`,
     });
   } else if (ops.pendingOver20min > 0) {

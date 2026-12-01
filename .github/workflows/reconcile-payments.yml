@@ -1,16 +1,21 @@
 name: Reconcile pending payments
 
 # Vercel Cron en el plan Hobby solo permite tareas diarias — este endpoint
-# necesita correr cada pocos minutos para que un pedido de SumUp (sin
+# necesita correr periódicamente para que un pedido de SumUp (sin
 # webhook) no se quede en PENDING durante horas si el comprador nunca vuelve
 # a /confirmacion. GitHub Actions no tiene esa limitación y es gratis para
 # este volumen, así que hace de disparador en vez de vercel.json.
 #
-# H-129: sin `timeout-minutes`, `--max-time` ni `concurrency`, una petición colgada acumulaba ejecuciones cada 5 min. Ahora una sola a la vez
+# Lote 22: corre CADA HORA, en el minuto 7 (el mismo que el disparador del panel y la conciliación diaria: Neon se despierta una vez, no una por tarea). Antes era
+# cada 5 min, y Neon (plan gratuito) se apaga tras 5 min sin uso: ese ritmo lo tenía encendido las 24 h y agotaba las horas de cómputo del mes (con el límite, la BD se
+# bloquea hasta el mes siguiente). Coste: un comprador que cierra la pestaña tras pagar con SumUp espera hasta 1 h su entrada, y el aforo de un checkout abandonado se
+# libera hasta 1 h más tarde. Si cambias esta cadencia, cambia `RECONCILE_PASS_EVERY_MS` (lib/ops-health.ts) y `TENANT_JOBS` del panel; los tests los vigilan.
+#
+# H-129: sin `timeout-minutes`, `--max-time` ni `concurrency`, una petición colgada acumulaba ejecuciones. Ahora una sola a la vez
 # (la siguiente espera, y GitHub descarta las intermedias), con tope de tiempo. Sin permisos sobre el repositorio: solo llama a una URL.
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '7 * * * *'
   workflow_dispatch: {}
 
 permissions: {}

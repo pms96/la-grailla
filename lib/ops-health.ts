@@ -84,8 +84,12 @@ const EVENT_ONGOING_MS = 12 * 3_600_000;
 
 /** Tope de tiempo de TODO el bloque: el health lo lee el panel con un tiempo de espera corto. */
 export const OPS_TIMEOUT_MS = 3000;
-/** Un pendiente solo es señal si el sistema ya debía haberlo liberado (H-115): plazo de liberación (40 min) + 5 min de margen. Antes eran 20 min y cada abandono avisaba. */
-const PENDING_OVER_MS = CHECKOUT_RELEASE_AFTER_MS + 5 * 60_000;
+/** Cada cuánto corre la conciliación que libera los pedidos abandonados (GitHub Actions y el panel, a la hora). Lote 22: antes era cada 5 min; con Neon en plan gratuito eso lo mantenía
+ *  encendido las 24 h. Si se cambia el disparador, cambia esto también (hay un test que fija los workflows y el del panel que fija `TENANT_JOBS`). */
+export const RECONCILE_PASS_EVERY_MS = 60 * 60_000;
+/** Un pendiente solo es señal si el sistema ya debía haberlo liberado (H-115): plazo de liberación (40 min) + UNA pasada completa de la conciliación (60 min) + 5 min de margen.
+ *  Antes eran 20 min y cada abandono avisaba; después 45 (pasada cada 5 min); con la pasada horaria, 45 volvía a avisar de cada abandono normal. */
+export const PENDING_OVER_MS = CHECKOUT_RELEASE_AFTER_MS + RECONCILE_PASS_EVERY_MS + 5 * 60_000;
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null);
 

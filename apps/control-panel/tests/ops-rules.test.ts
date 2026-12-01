@@ -74,8 +74,19 @@ describe('pedidos pendientes de pago', () => {
     expect(keys(evaluateOps(calm({ pendingOver20min: 1, pendingOldestMinutes: PENDING_CRITICAL_MIN }), NOW, null))).toEqual(['pending']);
   });
 
-  it('oldest > 60 aunque el contador de fuera de plazo venga a 0 (producer inconsistente) también se avisa', () => {
-    expect(keys(evaluateOps(calm({ pendingOver20min: 0, pendingOldestMinutes: 75 }), NOW, null))).toEqual(['pending_critical']);
+  it('oldest por encima del umbral crítico aunque el contador de fuera de plazo venga a 0 (producer inconsistente) también se avisa', () => {
+    expect(keys(evaluateOps(calm({ pendingOver20min: 0, pendingOldestMinutes: PENDING_CRITICAL_MIN + 15 }), NOW, null))).toEqual(['pending_critical']);
+  });
+
+  // Lote 22: la conciliación que libera los abandonos corre cada hora. «Crítico» (dinero sin resolver) tiene que significar que se perdieron al menos DOS pasadas, no una pasada normal.
+  it('el umbral crítico es la liberación (40 min) más dos pasadas de la conciliación, con margen', () => {
+    const passMin = TENANT_JOBS['reconcile-payments'].intervalMs / MIN;
+    expect(passMin).toBe(60);
+    expect(PENDING_CRITICAL_MIN).toBeGreaterThanOrEqual(40 + 2 * passMin);
+    // y el texto que ve el operador dice el mismo número
+    const e = evaluateOps(calm({ pendingOver20min: 1, pendingOldestMinutes: PENDING_CRITICAL_MIN + 1 }), NOW, null);
+    expect(e.findings[0].title).toContain(`más de ${PENDING_CRITICAL_MIN} min`);
+    expect(e.findings[0].line).toContain(`más de ${PENDING_CRITICAL_MIN} min`);
   });
 
   it('un contador >20 min sin edad conocida se avisa igualmente', () => {
@@ -149,20 +160,20 @@ describe('reconcile', () => {
   });
 
   it('se pueden dar a la vez (errores y parado)', () => {
-    expect(keys(evaluateOps(rc({ errors: 3, lastRunAt: minutesAgo(40) }), NOW, null))).toEqual(['reconcile_errors', 'reconcile_stale']);
+    expect(keys(evaluateOps(rc({ errors: 3, lastRunAt: minutesAgo(RECONCILE_STALE_MIN + 10) }), NOW, null))).toEqual(['reconcile_errors', 'reconcile_stale']);
   });
 });
 
 describe('avisar solo en el CAMBIO', () => {
   it('una señal que ya estaba no se repite; una nueva sí; la escalada de aviso a fallo sí', () => {
-    const a = evaluateOps(calm({ pendingOver20min: 1, pendingOldestMinutes: 46 }), NOW, null);
+    const a = evaluateOps(calm({ pendingOver20min: 1, pendingOldestMinutes: 110 }), NOW, null);
     expect(a.raise.map((f) => f.key)).toEqual(['pending']);
     const lines = (e: ReturnType<typeof evaluateOps>) => e.findings.map((f) => f.line).join(' · ');
 
-    const same = evaluateOps(calmAt(5 * MIN, { pendingOver20min: 1, pendingOldestMinutes: 51 }), NOW + 5 * MIN, lines(a));
+    const same = evaluateOps(calmAt(5 * MIN, { pendingOver20min: 1, pendingOldestMinutes: 115 }), NOW + 5 * MIN, lines(a));
     expect(same.raise).toEqual([]); // el número cambia, la señal es la misma
 
-    const plusErr = evaluateOps(calmAt(10 * MIN, { pendingOver20min: 1, pendingOldestMinutes: 61, emailsFailed: 1 }), NOW + 10 * MIN, lines(same));
+    const plusErr = evaluateOps(calmAt(10 * MIN, { pendingOver20min: 1, pendingOldestMinutes: PENDING_CRITICAL_MIN + 1, emailsFailed: 1 }), NOW + 10 * MIN, lines(same));
     expect(plusErr.raise.map((f) => f.key).sort()).toEqual(['emails_failed', 'pending_critical']); // escalada + nueva
   });
 
@@ -233,8 +244,8 @@ describe('contadores que el front no pudo medir (null)', () => {
     expect(e.recovered).toBe(false);
   });
 
-  it('conserva también el fallo crítico de pendientes (más de 60 min)', () => {
-    const before = previousOf({ pendingOver20min: 3, pendingOldestMinutes: 75 });
+  it('conserva también el fallo crítico de pendientes (más de PENDING_CRITICAL_MIN min)', () => {
+    const before = previousOf({ pendingOver20min: 3, pendingOldestMinutes: PENDING_CRITICAL_MIN + 15 });
     const e = evaluateOps(calm({ pendingOver20min: null }), NOW + 5 * MIN, before);
     expect(keys(e)).toEqual(['pending_critical']);
     expect(e.recovered).toBe(false);
@@ -417,7 +428,7 @@ describe('H-117: `reconcile: null` no da por resuelto lo que ya constaba', () =>
   const withErrors = calm({ reconcile: { lastRunAt: minutesAgo(2), errors: 3, unknown: 0, processing: 0, stuckOver24h: 0 } });
 
   it('con «el reconcile no corre» guardado, una pasada con `reconcile: null` CONSERVA la línea (ni «recuperado» ni nueva alerta después)', () => {
-    const first = evaluateOps(stale(60), NOW, null);
+    const first = evaluateOps(stale(RECONCILE_STALE_MIN + 30), NOW, null);
     const stored = first.findings.map((f) => f.line).join(' · ');
     const blip = evaluateOps(calm({ reconcile: null }), NOW + 5 * MIN, stored);
     expect(keys(blip)).toEqual(['reconcile_stale']);
@@ -436,7 +447,7 @@ describe('H-117: `reconcile: null` no da por resuelto lo que ya constaba', () =>
   });
 
   it('una pasada sin fecha (`lastRunAt: null`) conserva el «no corre» anterior, pero no inventa uno', () => {
-    const stored = evaluateOps(stale(60), NOW, null).findings.map((f) => f.line).join(' · ');
+    const stored = evaluateOps(stale(RECONCILE_STALE_MIN + 30), NOW, null).findings.map((f) => f.line).join(' · ');
     const noDate = calm({ reconcile: { lastRunAt: null, errors: 0, unknown: 0, processing: 0, stuckOver24h: 0 } });
     expect(keys(evaluateOps(noDate, NOW + 5 * MIN, stored))).toEqual(['reconcile_stale']);
     expect(evaluateOps(noDate, NOW, null).findings).toEqual([]);
@@ -455,21 +466,21 @@ describe('H-118: `ops` que el front no pudo medir es un punto ciego', () => {
     expect(keys(e1 as never)).toEqual(['ops_blind']);
     expect(e1.findings[0].line).toContain('1 sondeo seguido');
     expect(e1.raise).toEqual([]); // un tropiezo suelto no avisa
-    const e2 = evaluateOpsUnavailable(NOW + 5 * MIN, line(e1));
+    // Lote 22: la salud se sondea cada 12 h, así que los sondeos van separados 12 h y el aviso sale al segundo (≈ 24 h a ciegas).
+    expect(OPS_BLIND_AFTER).toBe(2);
+    const HOURS_12 = 12 * 60 * MIN;
+    const e2 = evaluateOpsUnavailable(NOW + HOURS_12, line(e1));
     expect(e2.findings[0].line).toContain('2 sondeos seguidos');
-    expect(e2.raise).toEqual([]);
-    const e3 = evaluateOpsUnavailable(NOW + 10 * MIN, line(e2));
+    expect(e2.findings[0].line).toContain('(sostenido)');
+    expect(e2.raise.map((f) => f.key)).toEqual(['ops_blind']);
+    expect(opsAlertFor(e2.raise)).toMatchObject({ severity: 'warning' });
+    const e3 = evaluateOpsUnavailable(NOW + 2 * HOURS_12, line(e2));
     expect(e3.findings[0].line).toContain('3 sondeos seguidos');
-    expect(e3.findings[0].line).toContain('(sostenido)');
-    expect(e3.raise.map((f) => f.key)).toEqual(['ops_blind']);
-    expect(opsAlertFor(e3.raise)).toMatchObject({ severity: 'warning' });
-    const e4 = evaluateOpsUnavailable(NOW + 15 * MIN, line(e3));
-    expect(e4.findings[0].line).toContain('4 sondeos seguidos');
-    expect(e4.raise).toEqual([]); // no repite el aviso en cada sondeo
+    expect(e3.raise).toEqual([]); // no repite el aviso en cada sondeo
   });
 
   it('conserva las señales anteriores en vez de darlas por resueltas', () => {
-    const stored = evaluateOps(calm({ emailsFailed: 2, pendingOldestMinutes: 70, pendingOver20min: 1 }), NOW, null).findings.map((f) => f.line).join(' · ');
+    const stored = evaluateOps(calm({ emailsFailed: 2, pendingOldestMinutes: PENDING_CRITICAL_MIN + 10, pendingOver20min: 1 }), NOW, null).findings.map((f) => f.line).join(' · ');
     const blind = evaluateOpsUnavailable(NOW + 5 * MIN, stored);
     expect(blind.findings.map((f) => f.key).sort()).toEqual(['emails_failed', 'ops_blind', 'pending_critical']);
     expect(blind.recovered).toBe(false);
@@ -558,10 +569,29 @@ describe('H-123: un fallo que sigue ahí se vuelve a avisar', () => {
 });
 
 describe('H-120: el umbral de «el reconcile no corre» deja margen sobre el backoff del propio panel', () => {
-  it('es MAYOR que el tope de espera de reconcile-payments tras fallos (15 min): antes coincidían y salía «crítico» sin que el cron estuviera roto', () => {
+  it('es MAYOR que el tope de espera de reconcile-payments tras fallos (1 h): antes coincidían y salía «crítico» sin que el cron estuviera roto', () => {
     const backoffMin = (TENANT_JOBS['reconcile-payments'].maxBackoffMs ?? 0) / 60_000;
-    expect(backoffMin).toBe(15);
+    expect(backoffMin).toBe(60);
     expect(RECONCILE_STALE_MIN).toBeGreaterThanOrEqual(backoffMin + 5);
+  });
+
+  // Lote 22: el reconcile corre cada hora (era cada 5 min). Con 25 min cada pasada normal habría salido «el reconcile no corre» en cuanto se mirase la salud.
+  it('es MAYOR que el intervalo normal del reconcile (1 h) con holgura para el retraso del disparador: una pasada puntual no es «no corre»', () => {
+    const passMin = TENANT_JOBS['reconcile-payments'].intervalMs / 60_000;
+    expect(RECONCILE_STALE_MIN).toBeGreaterThan(passMin);
+    expect(RECONCILE_STALE_MIN).toBeGreaterThanOrEqual(passMin * 1.5);
+  });
+
+  it('una última pasada de hace 50 min (una pasada horaria normal, con el disparador algo retrasado) NO es «no corre»', () => {
+    const e = evaluateOps(calm({ reconcile: { lastRunAt: minutesAgo(50), errors: 0, unknown: 0, processing: 0, stuckOver24h: 0 } }), NOW, null);
+    expect(e.findings).toEqual([]);
+  });
+});
+
+// Lote 22: la salud se sondea cada 12 h; «sin poder medir» cuenta sondeos seguidos. Con 3 sondeos serían 36 h a ciegas: se avisa como mucho al cabo de un día.
+describe('sin poder medir el negocio con la salud cada 12 h', () => {
+  it('OPS_BLIND_AFTER sondeos seguidos a ciegas son como mucho un día', () => {
+    expect(OPS_BLIND_AFTER * (TENANT_JOBS.health.intervalMs / 3_600_000)).toBeLessThanOrEqual(24);
   });
 });
 

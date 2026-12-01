@@ -107,6 +107,36 @@ describe('workflows de GitHub: crons y permisos', () => {
   });
 });
 
+// Lote 22: el plan gratuito de Neon suspende el cómputo a los 5 min sin uso y cobra por horas de cómputo (CU-h). Una tarea cada 5 o cada 30 min lo mantiene encendido
+// las 24 h aunque no haya nadie en la web; con el plan gratuito, pasarse de las horas del mes bloquea la BD hasta el mes siguiente. Aquí se fija que los disparadores
+// que tocan la BD (los de GitHub y los del panel) sean como mucho horarios y caigan en el MISMO minuto, para compartir un solo despertar.
+describe('Neon: los crons no mantienen la BD despierta las 24 h', () => {
+  const dir = path.join(ROOT, '.github/workflows');
+  const workflowCron = (f: string) => /^\s*-\s*cron:\s*'([^']+)'/m.exec(fs.readFileSync(path.join(dir, f), 'utf8'))?.[1] ?? '';
+  const WORKFLOWS = ['reconcile-payments.yml', 'cleanup-waiting-room.yml', 'reconcile-gateway.yml'];
+  const panel = JSON.parse(read('apps/control-panel/vercel.json')) as { crons: { path: string; schedule: string }[] };
+  const minuteOf = (schedule: string) => schedule.split(' ')[0];
+
+  it('ningún workflow de cron dispara más de una vez por hora (nada de `*/n` ni listas de minutos)', () => {
+    for (const f of WORKFLOWS) expect(workflowCron(f), f).toMatch(/^\d+ (\*|\d+) \* \* \*$/);
+  });
+
+  it('el disparador del panel tampoco dispara más de una vez por hora', () => {
+    expect(panel.crons.length).toBeGreaterThan(0);
+    for (const c of panel.crons) expect(c.schedule, c.path).toMatch(/^\d+ (\*|\d+) \* \* \*$/);
+  });
+
+  it('la conciliación de pagos y la limpieza de la sala de espera corren cada hora (no cada 5 ni cada 30 min)', () => {
+    expect(workflowCron('reconcile-payments.yml')).toMatch(/^\d+ \* \* \* \*$/);
+    expect(workflowCron('cleanup-waiting-room.yml')).toMatch(/^\d+ \* \* \* \*$/);
+  });
+
+  it('todos caen en el mismo minuto: Neon se despierta una vez, no una por tarea', () => {
+    const minutes = new Set([...WORKFLOWS.map((f) => minuteOf(workflowCron(f))), ...panel.crons.map((c) => minuteOf(c.schedule))]);
+    expect([...minutes]).toHaveLength(1);
+  });
+});
+
 // H-128: el preflight del corte no debe exigir lo que `keys:prod` no genera ni dejar mudos los canales de dinero.
 describe('platform-preflight: comprobaciones de entorno', () => {
   const pre = read('scripts/platform-preflight.ts');

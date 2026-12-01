@@ -592,11 +592,17 @@ describe('entrega del email del pedido (P0-08)', () => {
       ctl.inRequest = false;
       ctl.queue.length = 0;
       await shopAge(shop.id, 30 * MIN);
-      const r = await sweepUnsentOrderEmails({ deadline: Date.now() + 30_000, concurrency: 5 });
+      // Tope explícito de 5: lo que se prueba es el REPARTO entre entradas y tienda, no el valor por defecto (que es mayor desde que la pasada es horaria: lote 22).
+      const r = await sweepUnsentOrderEmails({ deadline: Date.now() + 30_000, concurrency: 5, limit: 5 });
       expect(r.examined).toBe(5); // el tope por pasada
       expect(shopMails()).toHaveLength(1);
       expect(tickets()).toHaveLength(4);
       expect(await getEmailState('tienda', shop.id)).toMatchObject({ status: 'sent' });
+    });
+
+    // Lote 22: con la conciliación cada hora (antes cada 5 min), un tope de 5 por pasada dejaba ≈ 5 emails por hora (antes ≈ 60). El techo sube para compensarlo; el límite real sigue siendo el tiempo.
+    it('el tope por defecto de una pasada compensa que ahora corra cada hora (al menos 30)', () => {
+      expect(EMAIL_SWEEP_BATCH).toBeGreaterThanOrEqual(30);
     });
 
     it('si un tipo no tiene candidatos, el otro usa todo el tope', async () => {

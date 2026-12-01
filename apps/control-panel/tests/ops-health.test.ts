@@ -3,6 +3,7 @@ import { generateMasterKey, type OpsBlock } from '@grailla/contracts';
 import { prisma } from '@/lib/db';
 import type { Alert } from '@/lib/services/alerts';
 import { MAX_ALERTS_PER_RUN, dispatchTenantJobs } from '@/lib/services/crons';
+import { PENDING_CRITICAL_MIN, RECONCILE_STALE_MIN } from '@/lib/services/ops-rules';
 import { verifyDomainManually } from '@/lib/services/domains';
 import { publishSubscription } from '@/lib/services/snapshot';
 import { createTenant } from '@/lib/services/tenants';
@@ -78,7 +79,10 @@ describe('señales de negocio en el disparador', () => {
   let alerts: Alert[];
   const spy = async (a: Alert) => void alerts.push(a);
   let t = Date.now();
+  // Lote 22: la salud ya no se sondea cada 5 min (ahora cada 12 h), pero estos tests prueban QUÉ se avisa y cuándo según el tiempo entre sondeos (emails sostenidos 10 min, recordatorios de 6 h…),
+  // no la cadencia: el reloj sigue avanzando 5 min por pasada y cada pasada fuerza el vencimiento de la tarea (`dueNow`). La cadencia real está en crons.test.ts.
   const clock = { now: () => t, next: (ms = 5 * MIN) => void (t += ms) };
+  const dueNow = () => prisma.cronState.updateMany({ data: { nextRunAt: new Date(0) } });
 
   async function publishedTenant(name = 'Cliente Ops') {
     const { actor } = await makeOperator('SUPERADMIN');
@@ -90,6 +94,7 @@ describe('señales de negocio en el disparador', () => {
   /** Una pasada de la tarea `health`, con lo que «manda» el cliente en ese momento. */
   const pass = async (probe: (now: number) => ProbeResult) => {
     vi.mocked(mockedProbe).mockResolvedValue(probe(clock.now()));
+    await dueNow();
     await dispatchTenantJobs({ jobs: ['health'], notify: spy, now: clock.now });
     clock.next();
   };
@@ -114,21 +119,21 @@ describe('señales de negocio en el disparador', () => {
 
   const blind = (): ProbeResult => ({ ...probeWith(null), opsStatus: 'unavailable' }) as ProbeResult;
 
-  it('H-118: tres sondeos seguidos sin poder medir `ops` avisan UNA vez, conservan las señales y, al volver, avisan la recuperación', async () => {
+  it('H-118: dos sondeos seguidos sin poder medir `ops` avisan UNA vez, conservan las señales y, al volver, avisan la recuperación', async () => {
+    // Lote 22: el umbral pasó de 3 a 2 sondeos porque la salud se sondea cada 12 h (2 sondeos ≈ 24 h a ciegas).
     const c = await publishedTenant('Peña Ciega');
     await pass((n) => probeWith(calmOps(n, { emailsFailed: 2 })));
     expect(alerts).toHaveLength(1); // el aviso de emails con error, ya dado
     alerts.length = 0;
     await pass(blind);
-    await pass(blind);
-    expect(alerts).toEqual([]); // un par de tropiezos no avisan
+    expect(alerts).toEqual([]); // un tropiezo suelto no avisa
     expect(await stored(c.subscriptionId)).toMatchObject({ error: expect.stringContaining('emails de confirmación con error de envío') }); // conservada
     await pass(blind);
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toMatchObject({ severity: 'warning', title: expect.stringContaining('sin poder medir') });
     await pass(blind);
     expect(alerts).toHaveLength(1); // no repite
-    expect(await stored(c.subscriptionId)).toMatchObject({ error: expect.stringMatching(/4 sondeos seguidos/) });
+    expect(await stored(c.subscriptionId)).toMatchObject({ error: expect.stringMatching(/3 sondeos seguidos/) });
     await pass((n) => probeWith(calmOps(n)));
     expect(alerts.at(-1)).toMatchObject({ severity: 'recovery' });
     expect(await stored(c.subscriptionId)).toMatchObject({ ok: true, error: null });
@@ -155,7 +160,7 @@ describe('señales de negocio en el disparador', () => {
     await pass((n) => probeWith(calmOps(n, { pendingOver20min: 2, pendingOldestMinutes: 52 }))); // sigue igual: no repite
     expect(alerts).toHaveLength(1);
 
-    await pass((n) => probeWith(calmOps(n, { pendingOver20min: 2, pendingOldestMinutes: 61 }))); // escala a fallo
+    await pass((n) => probeWith(calmOps(n, { pendingOver20min: 2, pendingOldestMinutes: PENDING_CRITICAL_MIN + 1 }))); // escala a fallo
     expect(alerts.map((a) => a.severity)).toEqual(['warning', 'critical']);
     expect(alerts[1].title).toContain('sin resolver');
 
@@ -183,7 +188,7 @@ describe('señales de negocio en el disparador', () => {
   it('emails fallidos y reconcile con errores o parado son FALLOS, en un solo aviso por pasada', async () => {
     await publishedTenant('Cliente Rojo');
     await pass((n) =>
-      probeWith(calmOps(n, { emailsFailed: 1, reconcile: { lastRunAt: new Date(n - 40 * MIN).toISOString(), errors: 2, unknown: 1, processing: 0, stuckOver24h: 0 } }))
+      probeWith(calmOps(n, { emailsFailed: 1, reconcile: { lastRunAt: new Date(n - (RECONCILE_STALE_MIN + 10) * MIN).toISOString(), errors: 2, unknown: 1, processing: 0, stuckOver24h: 0 } }))
     );
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toMatchObject({ severity: 'critical', title: 'Cliente Rojo: 3 señales de operación' });
@@ -247,6 +252,7 @@ describe('señales de negocio en el disparador', () => {
     /** Una pasada de salud de TODOS los clientes, de uno en uno (así se sabe cuáles agotan el tope), con el canal de avisos que se indique. */
     const passAll = async (probe: (now: number) => ProbeResult, notify: (a: Alert) => Promise<unknown>) => {
       vi.mocked(mockedProbe).mockResolvedValue(probe(clock.now()));
+      await dueNow();
       await dispatchTenantJobs({ jobs: ['health'], notify, now: clock.now, concurrency: 1 });
       clock.next();
     };

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { deriveCronSecret, generateMasterKey, parseMasterKey } from '@grailla/contracts';
 import { prisma } from '@/lib/db';
-import { DUE_GRACE_MS, MAX_BACKOFF_MS, TENANT_JOBS, dispatchTenantJobs, nextRunDelay } from '@/lib/services/crons';
+import { DUE_GRACE_MS, HEALTH_RETRY_MS, MAX_BACKOFF_MS, RECONCILE_CALL_TIMEOUT_MS, TENANT_JOBS, dispatchTenantJobs, nextRunDelay } from '@/lib/services/crons';
 import { verifyDomainManually } from '@/lib/services/domains';
 import { publishSubscription } from '@/lib/services/snapshot';
 import { freshStore, makeOperator, resetControlDb, rootCreateTenant } from './helpers';
@@ -38,15 +38,39 @@ describe('nextRunDelay', () => {
   const job = TENANT_JOBS['reconcile-payments'];
   it('éxito: intervalo menos el margen', () => expect(nextRunDelay(job, 0)).toBe(job.intervalMs - DUE_GRACE_MS));
   it('fallos: backoff exponencial con tope', () => {
-    expect(nextRunDelay(job, 1)).toBe(job.intervalMs);
-    expect(nextRunDelay(job, 2)).toBe(job.intervalMs * 2);
-    expect(nextRunDelay(TENANT_JOBS['cleanup-waiting-room'], 30)).toBe(MAX_BACKOFF_MS);
+    // La función es genérica: se prueba con una tarea de 1 h con un tope alto, que es donde el backoff dobla de verdad (con las tareas reales el tope es 1 h y ya lo alcanza el primer fallo).
+    // Cada espera lleva el margen de vencimiento: así el reintento cae en la siguiente pasada horaria del disparador y no se salta una vuelta entera.
+    const libre = { name: 'libre', intervalMs: 60 * 60_000, kind: 'cron' as const, maxBackoffMs: 8 * 3_600_000 };
+    expect(nextRunDelay(libre, 1)).toBe(60 * 60_000 - DUE_GRACE_MS);
+    expect(nextRunDelay(libre, 2)).toBe(2 * 60 * 60_000 - DUE_GRACE_MS);
+    expect(nextRunDelay(libre, 3)).toBe(4 * 60 * 60_000 - DUE_GRACE_MS);
+    expect(nextRunDelay(libre, 30)).toBe(8 * 3_600_000 - DUE_GRACE_MS);
+    expect(nextRunDelay({ ...libre, maxBackoffMs: undefined }, 30)).toBe(MAX_BACKOFF_MS - DUE_GRACE_MS);
+    expect(nextRunDelay(TENANT_JOBS['cleanup-waiting-room'], 30)).toBe(MAX_BACKOFF_MS - DUE_GRACE_MS);
   });
-  it('un cobro pendiente (reconcile) nunca espera más de 15 min, aunque el cliente lleve horas fallando', () => {
-    expect(nextRunDelay(job, 30)).toBe(15 * 60_000);
-    expect(nextRunDelay(TENANT_JOBS['cleanup-waiting-room'], 30)).toBe(MAX_BACKOFF_MS);
+  it('un cobro pendiente (reconcile) nunca espera más de 1 h tras fallos, aunque el cliente lleve horas fallando', () => {
+    expect(nextRunDelay(job, 1)).toBe(60 * 60_000 - DUE_GRACE_MS);
+    expect(nextRunDelay(job, 30)).toBe(60 * 60_000 - DUE_GRACE_MS);
+    expect(job.maxBackoffMs).toBe(60 * 60_000);
   });
-  it('la salud no se espacia aunque falle', () => expect(nextRunDelay(TENANT_JOBS.health, 7)).toBe(TENANT_JOBS.health.intervalMs - DUE_GRACE_MS));
+
+  // Lote 22: Neon en plan gratuito se apaga a los 5 min sin uso y se cobra por horas de cómputo; una tarea cada 5 min lo mantenía encendido las 24 h.
+  it('cadencias: salud 2 veces al día, pagos y sala de espera cada hora, conciliación con la pasarela a diario', () => {
+    expect(TENANT_JOBS.health.intervalMs).toBe(12 * 60 * 60_000);
+    expect(TENANT_JOBS['reconcile-payments'].intervalMs).toBe(60 * 60_000);
+    expect(TENANT_JOBS['cleanup-waiting-room'].intervalMs).toBe(60 * 60_000);
+    expect(TENANT_JOBS['reconcile-gateway'].intervalMs).toBe(24 * 60 * 60_000);
+  });
+  it('la salud, con éxito, espera 12 h menos el margen', () => expect(nextRunDelay(TENANT_JOBS.health, 0)).toBe(TENANT_JOBS.health.intervalMs - DUE_GRACE_MS));
+  it('la salud que FALLA se reintenta en 1 h, no a las 12 h: una caída no puede pasar medio día sin confirmarse', () => {
+    expect(HEALTH_RETRY_MS).toBe(60 * 60_000);
+    expect(nextRunDelay(TENANT_JOBS.health, 1)).toBe(HEALTH_RETRY_MS - DUE_GRACE_MS);
+    expect(nextRunDelay(TENANT_JOBS.health, 7)).toBe(HEALTH_RETRY_MS - DUE_GRACE_MS);
+  });
+  it('el margen de vencimiento cubre la llamada más lenta y el retraso del disparador horario (si no, la tarea saltaría una hora y correría cada 2 h)', () => {
+    expect(DUE_GRACE_MS).toBeGreaterThanOrEqual(RECONCILE_CALL_TIMEOUT_MS + 5 * 60_000);
+    for (const j of Object.values(TENANT_JOBS)) expect(nextRunDelay(j, 0)).toBeLessThan(j.intervalMs - RECONCILE_CALL_TIMEOUT_MS);
+  });
 });
 
 describe('dispatchTenantJobs', () => {
@@ -76,6 +100,15 @@ describe('dispatchTenantJobs', () => {
     expect(state).toMatchObject({ lastStatus: 'ok', lastHttp: 200, consecutiveFailures: 0 });
   });
 
+  it('un disparador horario que llega unos minutos antes de cumplirse la hora encuentra la tarea vencida (no salta una vuelta entera)', async () => {
+    await publishedTenant();
+    let clock = Date.now();
+    const opts = { jobs: ['reconcile-payments'], now: () => clock, fetchImpl: fakeFetch(() => ({ status: 200 })) };
+    expect((await dispatchTenantJobs(opts)).ran).toBe(1);
+    clock += 52 * 60_000; // el disparador del panel llega con retraso o antes de tiempo: con un margen de 1 min la tarea no tocaba y esperaba otra hora entera
+    expect((await dispatchTenantJobs(opts)).ran).toBe(1);
+  });
+
   it('un cliente que falla se espacia solo y NO frena a los demás', async () => {
     const bad = await publishedTenant();
     const good = await publishedTenant();
@@ -87,13 +120,12 @@ describe('dispatchTenantJobs', () => {
     const state = (id: string) => prisma.cronState.findUniqueOrThrow({ where: { subscriptionId_job: { subscriptionId: id, job: 'reconcile-payments' } } });
     expect(await state(bad.subscription.id)).toMatchObject({ consecutiveFailures: 1, lastStatus: 'error', lastHttp: 503 });
 
-    // 5 min después: el sano vuelve a correr; el que falló espera el doble (backoff) en el 2.º fallo.
-    clock += 5 * 60_000;
-    expect(await run()).toMatchObject({ ran: 2, failed: 1 });
+    // Con la tarea cada hora, el tope de espera tras un fallo es la propia hora: el que falla se reintenta en cada pasada (no se abandona ni se espera de más) y NO frena al sano.
+    clock += 49 * 60_000; // todavía no toca ninguno (la hora menos el margen de 10 min)
+    expect((await run()).due).toBe(0);
+    clock += 2 * 60_000; // 51 min: tocan los dos
+    expect(await run()).toMatchObject({ ran: 2, ok: 1, failed: 1 });
     expect((await state(bad.subscription.id)).consecutiveFailures).toBe(2);
-    clock += 5 * 60_000; // el sano toca; el malo (10 min de espera) todavía no
-    const third = await run();
-    expect(third).toMatchObject({ ran: 1, ok: 1 });
     expect((await state(good.subscription.id)).consecutiveFailures).toBe(0);
   });
 
@@ -153,7 +185,8 @@ describe('dispatchTenantJobs', () => {
     expect(h.error).toMatch(/Deriva/);
     expect(h.error).toMatch(/privacy_policy/);
 
-    await dispatchTenantJobs({ jobs: ['health'], now: () => Date.now() + 10 * 60_000, fetchImpl: fakeFetch(() => ({ status: 503, body: { status: 'error' } })) });
+    // Lote 22: la salud se repite a las 12 h (antes, a los 5 min): el segundo sondeo se hace 13 h después.
+    await dispatchTenantJobs({ jobs: ['health'], now: () => Date.now() + 13 * 3_600_000, fetchImpl: fakeFetch(() => ({ status: 503, body: { status: 'error' } })) });
     expect((await prisma.tenantHealth.findUniqueOrThrow({ where: { subscriptionId: t.subscription.id } })).status).toBe('unreachable');
   });
 

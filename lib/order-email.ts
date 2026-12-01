@@ -202,8 +202,10 @@ export interface EmailSweepResult {
   deferred: number;
 }
 
-/** Tope de pedidos que atiende UNA pasada del cron (los PDF y el SMTP son lo más caro de la función y el panel espera la respuesta). */
-export const EMAIL_SWEEP_BATCH = 5;
+/** Tope de pedidos que atiende UNA pasada del cron (los PDF y el SMTP son lo más caro de la función y el panel espera la respuesta). El tope real es el tiempo: el barrido para al agotar su presupuesto
+ *  (`emailSweepBudgetMs`, 12 s), así que este número solo es un techo. Lote 22: eran 5 con una pasada cada 5 min (≈ 60 por hora); con la pasada cada hora, 5 serían 5 por hora, y una lista gratuita
+ *  grande con la confirmación sin abrir tardaría días en enviarse. 30 deja ≈ 30 por hora, la mitad que antes, que cabe en el presupuesto de tiempo. */
+export const EMAIL_SWEEP_BATCH = 30;
 const envMs = (name: string, fallback: number) => {
   const n = Number(process.env[name]);
   return Number.isFinite(n) && n > 0 ? n : fallback;
